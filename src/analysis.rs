@@ -76,8 +76,18 @@ pub(crate) struct ResourceReference {
     pub raw: String,
     pub kind: ResourceKind,
     pub is_unit: bool,
+    pub alias: Option<String>,
+    pub imported_names: Option<Vec<String>>,
     pub start: usize,
     pub end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedResource {
+    pub uri: String,
+    pub kind: ResourceKind,
+    pub alias: Option<String>,
+    pub imported_names: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,12 +105,16 @@ pub(crate) struct Symbol {
     pub end: usize,
     pub scope: usize,
     pub declaration_token: usize,
+    pub type_name: Option<String>,
+    pub type_range: Option<(usize, usize)>,
+    pub domain_model: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Occurrence {
     pub start: usize,
     pub end: usize,
+    pub target_uri: String,
     pub symbol_index: usize,
 }
 
@@ -132,21 +146,10 @@ impl Document {
             .find(|(_, token)| token.start <= offset && offset <= token.end)
     }
 
-    pub fn symbol_at(&self, offset: usize) -> Option<(usize, &Symbol)> {
-        let occurrence = self
-            .occurrences
-            .iter()
-            .find(|occurrence| occurrence.start <= offset && offset <= occurrence.end)?;
-        Some((
-            occurrence.symbol_index,
-            &self.symbols[occurrence.symbol_index],
-        ))
-    }
-
-    pub fn occurrences_of(&self, symbol_index: usize) -> impl Iterator<Item = &Occurrence> {
+    pub fn occurrence_at(&self, offset: usize) -> Option<&Occurrence> {
         self.occurrences
             .iter()
-            .filter(move |occurrence| occurrence.symbol_index == symbol_index)
+            .find(|occurrence| occurrence.start <= offset && offset <= occurrence.end)
     }
 }
 
@@ -178,6 +181,7 @@ pub(crate) fn analyze_document(uri: &str, text: &str) -> Result<Document, String
         dialect,
         &tokens,
         text,
+        uri,
         &token_scopes,
         &scope_parents,
         &symbols,
@@ -411,14 +415,28 @@ fn collect_resource_references(
         }
         match (dialect, token_text(token, source)) {
             (Dialect::Relations | Dialect::Core, "import") => {
-                if let Some(uri) = tokens
-                    .get(index + 1)
-                    .filter(|next| next.kind == TokenKind::String && token_scopes[index + 1] == 0)
-                {
+                let end = (index + 1..tokens.len())
+                    .find(|candidate| {
+                        token_scopes[*candidate] == 0
+                            && token_text(&tokens[*candidate], source) == ";"
+                    })
+                    .unwrap_or(tokens.len());
+                if let Some(uri_index) = (index + 1..end).find(|candidate| {
+                    tokens[*candidate].kind == TokenKind::String && token_scopes[*candidate] == 0
+                }) {
+                    let uri = &tokens[uri_index];
+                    let alias = (index + 2 < uri_index
+                        && tokens.get(index + 1).is_some_and(|candidate| {
+                            candidate.kind == TokenKind::Identifier
+                                && token_text(&tokens[index + 2], source) == ":"
+                        }))
+                    .then(|| token_text(&tokens[index + 1], source).to_owned());
                     resources.push(ResourceReference {
                         raw: string_contents(token_text(uri, source)),
                         kind: ResourceKind::Module,
                         is_unit: false,
+                        alias,
+                        imported_names: None,
                         start: uri.start,
                         end: uri.end,
                     });
@@ -442,7 +460,16 @@ fn collect_resource_references(
                 }) else {
                     continue;
                 };
-                if let Some(reference) = resource_name(tokens, source, index + 1, import_index) {
+                if let Some(mut reference) = resource_name(tokens, source, index + 1, import_index)
+                {
+                    let end = (import_index + 1..tokens.len())
+                        .find(|candidate| {
+                            token_scopes[*candidate] == 0
+                                && token_text(&tokens[*candidate], source) == ";"
+                        })
+                        .unwrap_or(tokens.len());
+                    reference.imported_names =
+                        selected_import_names(tokens, source, import_index + 1, end);
                     resources.push(reference);
                 }
             }
@@ -465,6 +492,10 @@ fn collect_resource_references(
                             && matches!(token_text(&tokens[*candidate], source), "where" | ";")
                     })
                     .unwrap_or(tokens.len());
+                let alias = tokens
+                    .get(index + 1)
+                    .filter(|candidate| candidate.kind == TokenKind::Identifier)
+                    .map(|candidate| token_text(candidate, source).to_owned());
                 for uri in tokens[uses_index + 1..end]
                     .iter()
                     .filter(|candidate| candidate.kind == TokenKind::String)
@@ -473,6 +504,8 @@ fn collect_resource_references(
                         raw: string_contents(token_text(uri, source)),
                         kind: ResourceKind::Model,
                         is_unit: false,
+                        alias: alias.clone(),
+                        imported_names: None,
                         start: uri.start,
                         end: uri.end,
                     });
@@ -503,9 +536,25 @@ fn resource_name(
         raw,
         kind: ResourceKind::Module,
         is_unit: true,
+        alias: None,
+        imported_names: None,
         start: first.start,
         end: last.end,
     })
+}
+
+fn selected_import_names(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    end: usize,
+) -> Option<Vec<String>> {
+    let names = tokens[start..end]
+        .iter()
+        .filter(|token| token.kind == TokenKind::Identifier)
+        .map(|token| token_text(token, source).to_owned())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then_some(names)
 }
 
 fn string_contents(value: &str) -> String {
@@ -576,13 +625,20 @@ fn collect_symbols(
             declaration,
             kind,
             token_scopes[index],
-            tokens,
-            source,
+            (None, None),
+            (tokens, source),
         );
     }
 
     if dialect == Dialect::Operational {
         collect_operational_classifier_symbols(
+            tokens,
+            source,
+            token_scopes,
+            &mut symbols,
+            &mut declaration_tokens,
+        );
+        collect_operational_parameters(
             tokens,
             source,
             token_scopes,
@@ -638,18 +694,47 @@ fn scoped_name_end(tokens: &[Token], source: &str, start: usize) -> Option<usize
     Some(index)
 }
 
+fn type_annotation_after_colon(
+    tokens: &[Token],
+    source: &str,
+    colon: usize,
+    limit: usize,
+) -> Option<(String, usize, usize)> {
+    let mut start = colon + 1;
+    if start < limit && token_text(&tokens[start], source) == "{" {
+        start += 1;
+    }
+    let mut end = start;
+    if tokens.get(end)?.kind != TokenKind::Identifier {
+        return None;
+    }
+    while end + 2 < limit
+        && token_text(&tokens[end + 1], source) == "::"
+        && tokens[end + 2].kind == TokenKind::Identifier
+    {
+        end += 2;
+    }
+    let name = tokens[start..=end]
+        .iter()
+        .map(|token| token_text(token, source))
+        .collect::<String>();
+    Some((name, tokens[start].start, tokens[end].end))
+}
+
 fn push_symbol(
     symbols: &mut Vec<Symbol>,
     declaration_tokens: &mut HashSet<usize>,
     token_index: usize,
     kind: SymbolKind,
     scope: usize,
-    tokens: &[Token],
-    source: &str,
+    annotation: (Option<(String, usize, usize)>, Option<String>),
+    token_source: (&[Token], &str),
 ) {
     if !declaration_tokens.insert(token_index) {
         return;
     }
+    let (tokens, source) = token_source;
+    let (type_annotation, domain_model) = annotation;
     let token = &tokens[token_index];
     symbols.push(Symbol {
         name: token_text(token, source).to_owned(),
@@ -658,6 +743,9 @@ fn push_symbol(
         end: token.end,
         scope,
         declaration_token: token_index,
+        type_name: type_annotation.as_ref().map(|(name, _, _)| name.clone()),
+        type_range: type_annotation.map(|(_, start, end)| (start, end)),
+        domain_model,
     });
 }
 
@@ -684,11 +772,106 @@ fn collect_operational_classifier_symbols(
                 name_index,
                 kind,
                 token_scopes[index],
-                tokens,
-                source,
+                (None, None),
+                (tokens, source),
             );
         }
     }
+}
+
+fn collect_operational_parameters(
+    tokens: &[Token],
+    source: &str,
+    token_scopes: &[usize],
+    symbols: &mut Vec<Symbol>,
+    declaration_tokens: &mut HashSet<usize>,
+) {
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(
+            token_text(token, source),
+            "mapping" | "helper" | "query" | "constructor"
+        ) {
+            continue;
+        }
+        let mut name_start = index + 1;
+        while name_start < tokens.len()
+            && matches!(
+                token_text(&tokens[name_start], source),
+                "in" | "out" | "inout"
+            )
+        {
+            name_start += 1;
+        }
+        let Some(name_end) = scoped_name_end(tokens, source, name_start) else {
+            continue;
+        };
+        let Some(open_signature) = (name_end + 1..tokens.len())
+            .find(|candidate| token_text(&tokens[*candidate], source) == "(")
+        else {
+            continue;
+        };
+        let Some(close_signature) = matching_delimiter(tokens, source, open_signature, "(", ")")
+        else {
+            continue;
+        };
+        let Some(open_body) = operational_body_open(tokens, source, close_signature + 1) else {
+            continue;
+        };
+        let body_scope = token_scopes[open_body];
+
+        for (start, end) in
+            comma_separated_segments(tokens, source, open_signature + 1, close_signature)
+        {
+            let mut parameter_start = start;
+            while parameter_start < end
+                && matches!(
+                    token_text(&tokens[parameter_start], source),
+                    "in" | "out" | "inout"
+                )
+            {
+                parameter_start += 1;
+            }
+            let Some(colon) = (parameter_start..end)
+                .find(|candidate| token_text(&tokens[*candidate], source) == ":")
+            else {
+                continue;
+            };
+            let Some(parameter_name) = scoped_name_end(tokens, source, parameter_start) else {
+                continue;
+            };
+            if parameter_name >= colon {
+                continue;
+            }
+            let type_annotation = type_annotation_after_colon(tokens, source, colon, end);
+            push_symbol(
+                symbols,
+                declaration_tokens,
+                parameter_name,
+                SymbolKind::Variable,
+                body_scope,
+                (type_annotation, None),
+                (tokens, source),
+            );
+        }
+    }
+}
+
+fn operational_body_open(tokens: &[Token], source: &str, start: usize) -> Option<usize> {
+    let mut index = start;
+    while index < tokens.len() {
+        match token_text(&tokens[index], source) {
+            ";" => return None,
+            "when" | "where" => {
+                let open_block = (index + 1..tokens.len())
+                    .find(|candidate| token_text(&tokens[*candidate], source) == "{")?;
+                let close_block = matching_delimiter(tokens, source, open_block, "{", "}")?;
+                index = close_block + 1;
+            }
+            "{" => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 fn collect_relation_symbols(
@@ -727,14 +910,15 @@ fn collect_relation_symbols(
                 continue;
             };
             if start < colon && tokens[start].kind == TokenKind::Identifier {
+                let type_annotation = type_annotation_after_colon(tokens, source, colon, end);
                 push_symbol(
                     symbols,
                     declaration_tokens,
                     start,
                     SymbolKind::Model,
                     body_scope,
-                    tokens,
-                    source,
+                    (type_annotation, None),
+                    (tokens, source),
                 );
             }
         }
@@ -780,8 +964,9 @@ fn collect_relation_variables(
     let body_scope = token_scopes[open_body];
     let mut index = open_body + 1;
     while index < close_body {
-        if token_scopes[index] != body_scope || starts_relation_domain(tokens, source, index) {
-            break;
+        if token_scopes[index] != body_scope {
+            index += 1;
+            continue;
         }
         let end = (index..close_body)
             .find(|candidate| {
@@ -789,10 +974,29 @@ fn collect_relation_variables(
                     && token_text(&tokens[*candidate], source) == ";"
             })
             .unwrap_or(close_body);
+
+        if starts_relation_domain(tokens, source, index) {
+            collect_relation_domain_variables(
+                tokens,
+                source,
+                token_scopes,
+                (index, end),
+                body_scope,
+                symbols,
+                declaration_tokens,
+            );
+            if end == close_body {
+                break;
+            }
+            index = end + 1;
+            continue;
+        }
+
         let colon = (index..end).find(|candidate| {
             token_scopes[*candidate] == body_scope && token_text(&tokens[*candidate], source) == ":"
         });
         if let Some(colon) = colon {
+            let type_annotation = type_annotation_after_colon(tokens, source, colon, end);
             let mut candidate = index;
             while candidate < colon {
                 if tokens[candidate].kind == TokenKind::Identifier {
@@ -802,8 +1006,8 @@ fn collect_relation_variables(
                         candidate,
                         SymbolKind::Variable,
                         body_scope,
-                        tokens,
-                        source,
+                        (type_annotation.clone(), None),
+                        (tokens, source),
                     );
                 } else if token_text(&tokens[candidate], source) != "," {
                     break;
@@ -815,6 +1019,65 @@ fn collect_relation_variables(
             break;
         }
         index = end + 1;
+    }
+}
+
+fn collect_relation_domain_variables(
+    tokens: &[Token],
+    source: &str,
+    token_scopes: &[usize],
+    range: (usize, usize),
+    body_scope: usize,
+    symbols: &mut Vec<Symbol>,
+    declaration_tokens: &mut HashSet<usize>,
+) {
+    let (start, end) = range;
+    let mut domain_index = start;
+    while domain_index < end
+        && matches!(
+            token_text(&tokens[domain_index], source),
+            "checkonly" | "enforce"
+        )
+    {
+        domain_index += 1;
+    }
+    let primitive = domain_index < end && token_text(&tokens[domain_index], source) == "primitive";
+    if primitive {
+        domain_index += 1;
+    }
+    if domain_index >= end || token_text(&tokens[domain_index], source) != "domain" {
+        return;
+    }
+
+    let templates_start = domain_index + 1 + usize::from(!primitive);
+    let domain_model = (!primitive)
+        .then(|| tokens.get(domain_index + 1))
+        .flatten()
+        .filter(|token| token.kind == TokenKind::Identifier)
+        .map(|token| token_text(token, source).to_owned());
+
+    for (template_start, template_end) in
+        comma_separated_segments(tokens, source, templates_start, end)
+    {
+        let colon = (template_start..template_end).find(|candidate| {
+            token_scopes[*candidate] == body_scope && token_text(&tokens[*candidate], source) == ":"
+        });
+        let Some(colon) = colon else {
+            continue;
+        };
+        if template_start >= colon || tokens[template_start].kind != TokenKind::Identifier {
+            continue;
+        }
+        let type_annotation = type_annotation_after_colon(tokens, source, colon, template_end);
+        push_symbol(
+            symbols,
+            declaration_tokens,
+            template_start,
+            SymbolKind::Variable,
+            body_scope,
+            (type_annotation, domain_model.clone()),
+            (tokens, source),
+        );
     }
 }
 
@@ -885,6 +1148,55 @@ fn matching_delimiter(
         }
     }
     None
+}
+
+fn relation_domain_models(
+    tokens: &[Token],
+    source: &str,
+    token_scopes: &[usize],
+    body_scope: usize,
+    open_body: usize,
+    close_body: usize,
+) -> Vec<Option<String>> {
+    (open_body + 1..close_body)
+        .filter(|candidate| {
+            token_scopes[*candidate] == body_scope
+                && token_text(&tokens[*candidate], source) == "domain"
+        })
+        .map(|candidate| {
+            if candidate > 0 && token_text(&tokens[candidate - 1], source) == "primitive" {
+                None
+            } else {
+                next_identifier(tokens, candidate + 1)
+                    .map(|model| token_text(&tokens[model], source).to_owned())
+            }
+        })
+        .collect()
+}
+
+fn relation_domain_signature_for_symbol(
+    tokens: &[Token],
+    source: &str,
+    token_scopes: &[usize],
+    symbol: &Symbol,
+) -> Option<Vec<Option<String>>> {
+    let open_body = (symbol.declaration_token + 1..tokens.len())
+        .find(|candidate| token_text(&tokens[*candidate], source) == "{")?;
+    let close_body = matching_delimiter(tokens, source, open_body, "{", "}")?;
+    let body_scope = token_scopes[open_body];
+    Some(relation_domain_models(
+        tokens,
+        source,
+        token_scopes,
+        body_scope,
+        open_body,
+        close_body,
+    ))
+}
+
+fn relation_domain_signature(document: &Document, symbol: &Symbol) -> Option<Vec<Option<String>>> {
+    let (token_scopes, _) = assign_scopes(&document.tokens, &document.text);
+    relation_domain_signature_for_symbol(&document.tokens, &document.text, &token_scopes, symbol)
 }
 
 fn semantic_diagnostics(
@@ -981,6 +1293,54 @@ fn semantic_diagnostics(
                 });
             }
 
+            if let Some(overrides_index) = (name_index + 1..open_body)
+                .find(|candidate| token_text(&tokens[*candidate], source) == "overrides")
+            {
+                if let Some(reference) = next_identifier(tokens, overrides_index + 1) {
+                    let base_name = token_text(&tokens[reference], source);
+                    let base = symbols.iter().find(|symbol| {
+                        symbol.kind == SymbolKind::Relation
+                            && symbol.name == base_name
+                            && scope_is_visible(
+                                symbol.scope,
+                                token_scopes[reference],
+                                scope_parents,
+                            )
+                    });
+                    if let Some(base) = base {
+                        let current_domains = relation_domain_models(
+                            tokens,
+                            source,
+                            token_scopes,
+                            body_scope,
+                            open_body,
+                            close_body,
+                        );
+                        let base_domains = relation_domain_signature_for_symbol(
+                            tokens,
+                            source,
+                            token_scopes,
+                            base,
+                        );
+                        if base_domains
+                            .as_ref()
+                            .is_some_and(|domains| *domains != current_domains)
+                        {
+                            diagnostics.push(Diagnostic {
+                                start: tokens[reference].start,
+                                end: tokens[reference].end,
+                                severity: Severity::Error,
+                                code: "qvt.relationOverrideDomains",
+                                message: format!(
+                                    "Overriding relation `{}` must preserve the domain model sequence of `{base_name}`.",
+                                    token_text(&tokens[name_index], source)
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
             for candidate in open_body + 1..close_body {
                 if token_scopes[candidate] != body_scope
                     || token_text(&tokens[candidate], source) != "domain"
@@ -1020,6 +1380,7 @@ fn resolve_occurrences(
     dialect: Dialect,
     tokens: &[Token],
     source: &str,
+    uri: &str,
     token_scopes: &[usize],
     scope_parents: &[Option<usize>],
     symbols: &[Symbol],
@@ -1056,10 +1417,196 @@ fn resolve_occurrences(
         occurrences.push(Occurrence {
             start: token.start,
             end: token.end,
+            target_uri: uri.to_owned(),
             symbol_index,
         });
     }
     occurrences
+}
+
+pub(crate) fn resolve_imported_references(
+    documents: &mut HashMap<String, Document>,
+    imports: &HashMap<String, Vec<ResolvedResource>>,
+) {
+    let indexed_symbols = documents
+        .iter()
+        .map(|(uri, document)| {
+            (
+                uri.clone(),
+                document
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .map(|(index, symbol)| (symbol.name.clone(), symbol.kind, symbol.scope, index))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let relation_signatures = documents
+        .iter()
+        .flat_map(|(uri, document)| {
+            document
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, symbol)| symbol.kind == SymbolKind::Relation)
+                .filter_map(move |(index, symbol)| {
+                    relation_domain_signature(document, symbol)
+                        .map(|signature| ((uri.clone(), index), signature))
+                })
+        })
+        .collect::<HashMap<_, _>>();
+    let document_uris = documents.keys().cloned().collect::<Vec<_>>();
+
+    for uri in document_uris {
+        let Some(document) = documents.get_mut(&uri) else {
+            continue;
+        };
+        let Some(imported_resources) = imports.get(&uri) else {
+            continue;
+        };
+        let mut existing_ranges = document
+            .occurrences
+            .iter()
+            .map(|occurrence| (occurrence.start, occurrence.end))
+            .collect::<HashSet<_>>();
+        let mut new_diagnostics = Vec::new();
+
+        for (token_index, token) in document.tokens.iter().enumerate() {
+            if token.kind != TokenKind::Identifier
+                || !existing_ranges.insert((token.start, token.end))
+            {
+                continue;
+            }
+            let name = token_text(token, &document.text);
+            let expected = expected_reference_kind(
+                document.dialect,
+                &document.tokens,
+                &document.text,
+                token_index,
+            );
+            let mut candidates = imported_resources
+                .iter()
+                .filter(|resource| resource.kind == ResourceKind::Module)
+                .filter(|resource| {
+                    resource
+                        .imported_names
+                        .as_ref()
+                        .is_none_or(|names| names.iter().any(|imported| imported == name))
+                })
+                .flat_map(|resource| {
+                    indexed_symbols
+                        .get(&resource.uri)
+                        .into_iter()
+                        .flatten()
+                        .filter(move |(symbol_name, kind, _, _)| {
+                            symbol_name == name && expected.is_none_or(|expected| *kind == expected)
+                        })
+                        .map(move |(_, kind, scope, symbol_index)| {
+                            (resource.uri.as_str(), *kind, *scope, *symbol_index)
+                        })
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_unstable_by(|left, right| (left.0, left.3).cmp(&(right.0, right.3)));
+            candidates.dedup_by(|left, right| left.0 == right.0 && left.3 == right.3);
+
+            match candidates.as_slice() {
+                [(target_uri, _, _, symbol_index)] => {
+                    document.occurrences.push(Occurrence {
+                        start: token.start,
+                        end: token.end,
+                        target_uri: (*target_uri).to_owned(),
+                        symbol_index: *symbol_index,
+                    });
+                    if expected == Some(SymbolKind::Relation)
+                        && token_index > 0
+                        && token_text(&document.tokens[token_index - 1], &document.text)
+                            == "overrides"
+                    {
+                        let current_relation = document
+                            .symbols
+                            .iter()
+                            .filter(|symbol| {
+                                symbol.kind == SymbolKind::Relation
+                                    && symbol.declaration_token < token_index
+                            })
+                            .max_by_key(|symbol| symbol.declaration_token);
+                        let current_signature = current_relation
+                            .and_then(|symbol| relation_domain_signature(document, symbol));
+                        let target_signature =
+                            relation_signatures.get(&(target_uri.to_string(), *symbol_index));
+                        if let (Some(current), Some(target), Some(current_relation)) =
+                            (current_signature, target_signature, current_relation)
+                        {
+                            if &current != target {
+                                new_diagnostics.push(Diagnostic {
+                                    start: token.start,
+                                    end: token.end,
+                                    severity: Severity::Error,
+                                    code: "qvt.relationOverrideDomains",
+                                    message: format!(
+                                        "Overriding relation `{}` must preserve the domain model sequence of `{name}`.",
+                                        current_relation.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                [] => {
+                    if let Some(
+                        expected @ (SymbolKind::Relation
+                        | SymbolKind::Mapping
+                        | SymbolKind::Transformation),
+                    ) = expected
+                    {
+                        let diagnosed_here = document.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.start == token.start
+                                && diagnostic.end == token.end
+                                && matches!(
+                                    diagnostic.code,
+                                    "qvt.unknownRelation" | "qvt.unresolvedReference"
+                                )
+                        });
+                        let resource_failed = document.diagnostics.iter().any(|diagnostic| {
+                            matches!(
+                                diagnostic.code,
+                                "qvt.unresolvedResource"
+                                    | "qvt.unreadableResource"
+                                    | "qvt.invalidModuleResource"
+                            )
+                        });
+                        if !diagnosed_here && !resource_failed {
+                            new_diagnostics.push(Diagnostic {
+                                start: token.start,
+                                end: token.end,
+                                severity: Severity::Error,
+                                code: "qvt.unresolvedReference",
+                                message: format!(
+                                    "{} `{name}` is not declared in this module or its imports.",
+                                    expected.label()
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ if expected.is_some() => new_diagnostics.push(Diagnostic {
+                    start: token.start,
+                    end: token.end,
+                    severity: Severity::Error,
+                    code: "qvt.ambiguousSymbol",
+                    message: format!(
+                        "Reference `{name}` matches multiple imported {} declarations.",
+                        expected.expect("guarded by expected.is_some()").label()
+                    ),
+                }),
+                _ => {}
+            }
+        }
+
+        document.diagnostics.extend(new_diagnostics);
+        document.diagnostics = deduplicate_diagnostics(std::mem::take(&mut document.diagnostics));
+    }
 }
 
 fn expected_reference_kind(
@@ -1071,14 +1618,23 @@ fn expected_reference_kind(
     let previous = token_index
         .checked_sub(1)
         .map(|index| token_text(&tokens[index], source));
+    if dialect == Dialect::Operational && previous == Some("extends") {
+        return token_index.checked_sub(2).and_then(|kind| {
+            match token_text(&tokens[kind], source) {
+                "transformation" => Some(SymbolKind::Transformation),
+                "library" => Some(SymbolKind::Library),
+                _ => None,
+            }
+        });
+    }
     match (dialect, previous) {
         (Dialect::Relations, Some("domain")) => Some(SymbolKind::Model),
         (Dialect::Relations, Some("overrides")) => Some(SymbolKind::Relation),
+        (Dialect::Relations, Some("extends")) => Some(SymbolKind::Transformation),
         (Dialect::Operational, Some("refines")) => Some(SymbolKind::Mapping),
         (Dialect::Core, Some("refines")) => Some(SymbolKind::Mapping),
         (Dialect::Core, Some("in")) => Some(SymbolKind::Transformation),
         (Dialect::Core, Some("extends")) => Some(SymbolKind::Transformation),
-        (Dialect::Operational, Some("extends")) => Some(SymbolKind::Transformation),
         _ => None,
     }
 }
@@ -1247,7 +1803,16 @@ transformation Demo(source : SourceMM, target : TargetMM) {
             .iter()
             .position(|symbol| symbol.kind == SymbolKind::Variable && symbol.name == "local")
             .expect("local relation variable");
-        assert_eq!(document.occurrences_of(variable).count(), 2);
+        assert_eq!(
+            document
+                .occurrences
+                .iter()
+                .filter(|occurrence| {
+                    occurrence.target_uri == document.uri && occurrence.symbol_index == variable
+                })
+                .count(),
+            2
+        );
         assert!(!document
             .diagnostics
             .iter()
@@ -1274,7 +1839,37 @@ transformation Demo(source : SourceMM, target : TargetMM) {
             .iter()
             .position(|symbol| symbol.kind == SymbolKind::Relation && symbol.name == "Base")
             .expect("base relation");
-        assert_eq!(document.occurrences_of(symbol).count(), 2);
+        assert_eq!(
+            document
+                .occurrences
+                .iter()
+                .filter(|occurrence| {
+                    occurrence.target_uri == document.uri && occurrence.symbol_index == symbol
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn reports_relation_override_domain_mismatches() {
+        let source = r#"
+transformation Demo(source : SourceMM, target : TargetMM) {
+  relation Base {
+    checkonly domain source s : SourceMM::Item {};
+    enforce domain target t : TargetMM::Item {};
+  }
+  relation Derived overrides Base {
+    checkonly domain target t : TargetMM::Item {};
+    enforce domain source s : SourceMM::Item {};
+  }
+}
+"#;
+        let document = analyze_document("file:///demo.qvtr", source).expect("analyze module");
+        assert!(document
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "qvt.relationOverrideDomains"));
     }
 
     #[test]
@@ -1330,5 +1925,47 @@ transformation Demo(source : SourceMM, target : TargetMM) {
         assert_eq!(operational.resources[0].kind, ResourceKind::Module);
         assert_eq!(operational.resources[1].raw, "models/source.ecore");
         assert_eq!(operational.resources[1].kind, ResourceKind::Model);
+        assert_eq!(operational.resources[1].alias.as_deref(), Some("Source"));
+    }
+
+    #[test]
+    fn collects_import_aliases_and_selective_imports() {
+        let relations = analyze_document(
+            "file:///workspace/relations.qvtr",
+            "import SourceMM: 'models/source.ecore';",
+        )
+        .expect("relations document");
+        assert_eq!(relations.resources[0].alias.as_deref(), Some("SourceMM"));
+
+        let operational = analyze_document(
+            "file:///workspace/main.qvto",
+            "from demo.helpers import Convert, Normalize;",
+        )
+        .expect("operational document");
+        assert_eq!(operational.resources[0].raw, "demo.helpers");
+        assert_eq!(
+            operational.resources[0].imported_names.as_deref(),
+            Some(&["Convert".to_owned(), "Normalize".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn indexes_typed_operational_mapping_parameters() {
+        let document = analyze_document(
+            "file:///workspace/mapping.qvto",
+            r#"
+modeltype SourceMM uses 'models/source.ecore';
+transformation Demo() {
+  mapping Convert(in item : SourceMM::Book) {}
+}
+"#,
+        )
+        .expect("analyze operational module");
+        let parameter = document
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == SymbolKind::Variable && symbol.name == "item")
+            .expect("typed mapping parameter");
+        assert_eq!(parameter.type_name.as_deref(), Some("SourceMM::Book"));
     }
 }

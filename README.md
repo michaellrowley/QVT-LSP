@@ -46,12 +46,15 @@ Implemented LSP features:
 
 - Full-document open/change/close synchronization and push diagnostics.
 - Tree-sitter syntax diagnostics for each dialect.
-- Initial semantic diagnostics for duplicate declarations and selected QVT
-  Relations constraints (domain model references, domain count, and local
-  relation overrides).
-- Keyword and in-file symbol completion; hover for declared symbols and
-  dialect keywords.
-- In-file definitions, references, and rename for indexed declarations.
+- Local QVT module imports and external Ecore package metadata, including
+  transitive imports and workspace Ecore lookup by package namespace URI.
+- Semantic diagnostics for duplicate declarations, selected Relations rules,
+  imported relation references, relation override domain compatibility, and
+  explicit Ecore-backed classifier/feature conformance.
+- Keyword, in-file, direct-import symbol, and imported Ecore classifier
+  completion; hover for indexed symbols, classifiers, and dialect keywords.
+- Definitions, references, and rename across the loaded QVT dependency graph
+  for indexed declarations.
 - Document/workspace symbols.
 - Conservative indentation formatting that preserves line breaks and
   non-leading token spacing.
@@ -59,17 +62,22 @@ Implemented LSP features:
 ## Support and limitations
 
 The grammar sources cover the three QVT dialects and reference OCL productions.
-The LSP currently provides syntax parsing and a small set of structural
-semantic checks; it does **not** implement the complete OMG QVT 1.3 semantic
-definition. In particular:
+The LSP now resolves local QVT module imports and Ecore package resources.
+Relative paths and `file:` URIs are supported; a non-file model namespace URI
+is matched to a local workspace Ecore package, but arbitrary network and
+platform/plugin resource loading are not performed. QVT module resources must
+also be available as local files.
 
-- It does not resolve imported or external transformation/model resources.
-- It does not perform complete QVT/OCL name resolution, type inference,
-  conformance checks, or validate mapping/relation execution semantics.
-- Relation checks are limited to local model declarations, the minimum domain
-  count, and local `overrides` references when imports/extension are absent.
-- Completion and symbol indexing are syntax-oriented and do not model all
-  dialect-specific namespaces or scopes.
+The server still does **not** implement the complete OMG QVT 1.3 semantic
+definition. Name resolution is limited to indexed declarations and direct
+imports in recognized reference contexts. Type/conformance checks cover
+explicit Ecore-backed Relations domain types and Operational mapping parameters,
+including feature access chains, but do not provide full OCL inference,
+operation overload resolution, or general model validation. Relations override
+checks compare the domain model sequence; they do not prove execution
+equivalence. QVT Core and many mapping/relation execution rules remain
+unchecked, and symbol indexing does not represent every dialect-specific
+namespace or lexical scope.
 - Formatting only normalizes indentation and trailing whitespace; it is not a
   canonical QVT formatter.
 

@@ -8,8 +8,13 @@ use lsp_server::{Connection, Message, Notification, Response};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::analysis::{analyze_document, Document, Severity, Symbol, SymbolKind, Token};
-use crate::resources::{resolve_resources, ExternalClassifierKind, ExternalModel};
+use crate::analysis::{
+    analyze_document, resolve_imported_references, Document, Occurrence, ResolvedResource,
+    ResourceKind, Severity, Symbol, SymbolKind, Token,
+};
+use crate::resources::{
+    resolve_resources, validate_external_model_usage, ExternalClassifierKind, ExternalModel,
+};
 
 type Documents = HashMap<String, Document>;
 type DocumentVersions = HashMap<String, i64>;
@@ -21,6 +26,7 @@ struct Workspace {
     versions: DocumentVersions,
     roots: Vec<PathBuf>,
     models: HashMap<String, ExternalModel>,
+    imports: HashMap<String, Vec<ResolvedResource>>,
 }
 
 impl Workspace {
@@ -56,9 +62,12 @@ impl Workspace {
     }
 
     fn rebuild_resources(&mut self) {
-        let graph = resolve_resources(&self.open_documents, &self.roots);
+        let mut graph = resolve_resources(&self.open_documents, &self.roots);
+        resolve_imported_references(&mut graph.documents, &graph.imports);
+        validate_external_model_usage(&mut graph.documents, &graph.models, &graph.imports);
         self.documents = graph.documents;
         self.models = graph.models;
+        self.imports = graph.imports;
     }
 }
 
@@ -122,6 +131,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                         &request.params,
                         &workspace.documents,
                         &workspace.models,
+                        &workspace.imports,
                     ) {
                         Ok(result) => Response::new_ok(request.id, result),
                         Err(error) => Response::new_err(request.id, error.code, error.message),
@@ -356,10 +366,11 @@ fn handle_request(
     params: &Value,
     documents: &Documents,
     models: &HashMap<String, ExternalModel>,
+    imports: &HashMap<String, Vec<ResolvedResource>>,
 ) -> Result<Value, RpcError> {
     match method {
-        "textDocument/completion" => completion(params, documents, models),
-        "textDocument/hover" => hover(params, documents, models),
+        "textDocument/completion" => completion(params, documents, models, imports),
+        "textDocument/hover" => hover(params, documents, models, imports),
         "textDocument/definition" => definition(params, documents),
         "textDocument/references" => references(params, documents),
         "textDocument/prepareRename" => prepare_rename(params, documents),
@@ -375,6 +386,7 @@ fn completion(
     params: &Value,
     documents: &Documents,
     models: &HashMap<String, ExternalModel>,
+    imports: &HashMap<String, Vec<ResolvedResource>>,
 ) -> Result<Value, RpcError> {
     let Some((uri, line, character)) = text_location(params) else {
         return Err(RpcError::invalid_params(
@@ -414,12 +426,24 @@ fn completion(
             }));
         }
     }
-    for (resource_uri, imported) in documents {
-        if resource_uri == &uri {
+    for resource in imports
+        .get(&uri)
+        .into_iter()
+        .flatten()
+        .filter(|resource| resource.kind == ResourceKind::Module)
+    {
+        let Some(imported) = documents.get(&resource.uri) else {
             continue;
-        }
+        };
         for symbol in &imported.symbols {
-            if symbol.name.starts_with(&prefix) && labels.insert(symbol.name.clone()) {
+            if symbol.name.starts_with(&prefix)
+                && resource.imported_names.as_ref().is_none_or(|names| {
+                    names
+                        .iter()
+                        .any(|imported_name| imported_name == &symbol.name)
+                })
+                && labels.insert(symbol.name.clone())
+            {
                 items.push(json!({
                     "label": symbol.name,
                     "kind": completion_kind(symbol.kind),
@@ -432,7 +456,13 @@ fn completion(
             }
         }
     }
-    for model in models.values() {
+    for model in imports
+        .get(&uri)
+        .into_iter()
+        .flatten()
+        .filter(|resource| resource.kind == ResourceKind::Model)
+        .filter_map(|resource| models.get(&resource.uri))
+    {
         for classifier in &model.classifiers {
             if classifier.name.starts_with(&prefix) && labels.insert(classifier.name.clone()) {
                 let kind = match classifier.kind {
@@ -506,6 +536,7 @@ fn hover(
     params: &Value,
     documents: &Documents,
     models: &HashMap<String, ExternalModel>,
+    imports: &HashMap<String, Vec<ResolvedResource>>,
 ) -> Result<Value, RpcError> {
     let Some((uri, line, character)) = text_location(params) else {
         return Err(RpcError::invalid_params(
@@ -516,7 +547,8 @@ fn hover(
         return Ok(Value::Null);
     };
     let offset = document.offset_at_position(line, character);
-    if let Some((_, symbol)) = document.symbol_at(offset) {
+    if let Some((target_document, occurrence, symbol)) = resolved_symbol_at(documents, &uri, offset)
+    {
         return Ok(json!({
             "contents": {
                 "kind": "markdown",
@@ -524,10 +556,10 @@ fn hover(
                     "**{}** `{}`\n\nDeclared in {}.",
                     symbol.kind.label(),
                     symbol.name,
-                    document.dialect.name()
+                    target_document.dialect.name()
                 )
             },
-            "range": range_value(document, symbol.start, symbol.end)
+            "range": range_value(document, occurrence.start, occurrence.end)
         }));
     }
     let Some((_, token)) = document.token_at(offset) else {
@@ -549,13 +581,20 @@ fn hover(
         }));
     }
     if token.kind == crate::analysis::TokenKind::Identifier {
-        if let Some((model, classifier)) = models.values().find_map(|model| {
-            model
-                .classifiers
-                .iter()
-                .find(|classifier| classifier.name == name)
-                .map(|classifier| (model, classifier))
-        }) {
+        if let Some((model, classifier)) = imports
+            .get(&uri)
+            .into_iter()
+            .flatten()
+            .filter(|resource| resource.kind == ResourceKind::Model)
+            .filter_map(|resource| models.get(&resource.uri))
+            .find_map(|model| {
+                model
+                    .classifiers
+                    .iter()
+                    .find(|classifier| classifier.name == name)
+                    .map(|classifier| (model, classifier))
+            })
+        {
             let mut description = format!(
                 "**{:?}** `{}`\n\nModel: `{}` (`{}`)",
                 classifier.kind,
@@ -620,20 +659,32 @@ fn hover(
     Ok(Value::Null)
 }
 
+fn resolved_symbol_at<'a>(
+    documents: &'a Documents,
+    uri: &str,
+    offset: usize,
+) -> Option<(&'a Document, &'a Occurrence, &'a Symbol)> {
+    let source_document = documents.get(uri)?;
+    let occurrence = source_document.occurrence_at(offset)?;
+    let target_document = documents.get(&occurrence.target_uri)?;
+    let symbol = target_document.symbols.get(occurrence.symbol_index)?;
+    Some((target_document, occurrence, symbol))
+}
+
 fn definition(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
     let Some((uri, line, character)) = text_location(params) else {
         return Err(RpcError::invalid_params(
             "definition requires textDocument.uri and position",
         ));
     };
-    let Some(document) = documents.get(&uri) else {
+    let Some(source_document) = documents.get(&uri) else {
         return Ok(Value::Null);
     };
-    let offset = document.offset_at_position(line, character);
-    let Some((_, symbol)) = document.symbol_at(offset) else {
+    let offset = source_document.offset_at_position(line, character);
+    let Some((target_document, _, symbol)) = resolved_symbol_at(documents, &uri, offset) else {
         return Ok(Value::Null);
     };
-    Ok(location_value(document, symbol.start, symbol.end))
+    Ok(location_value(target_document, symbol.start, symbol.end))
 }
 
 fn references(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
@@ -642,25 +693,39 @@ fn references(params: &Value, documents: &Documents) -> Result<Value, RpcError> 
             "references requires textDocument.uri and position",
         ));
     };
-    let Some(document) = documents.get(&uri) else {
+    let Some(source_document) = documents.get(&uri) else {
         return Ok(json!([]));
     };
-    let offset = document.offset_at_position(line, character);
-    let Some((symbol_index, _)) = document.symbol_at(offset) else {
+    let offset = source_document.offset_at_position(line, character);
+    let Some((target_document, occurrence, symbol)) = resolved_symbol_at(documents, &uri, offset)
+    else {
         return Ok(json!([]));
     };
+    let target_uri = target_document.uri.as_str();
+    let symbol_index = occurrence.symbol_index;
+    let symbol_start = symbol.start;
+    let symbol_end = symbol.end;
     let include_declaration = params
         .get("context")
         .and_then(|context| context.get("includeDeclaration"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let symbol = &document.symbols[symbol_index];
-    let locations = document
-        .occurrences_of(symbol_index)
-        .filter(|occurrence| {
-            include_declaration || occurrence.start != symbol.start || occurrence.end != symbol.end
+    let locations = documents
+        .values()
+        .flat_map(|document| {
+            document
+                .occurrences
+                .iter()
+                .filter(move |occurrence| {
+                    occurrence.target_uri == target_uri
+                        && occurrence.symbol_index == symbol_index
+                        && (include_declaration
+                            || document.uri != target_uri
+                            || occurrence.start != symbol_start
+                            || occurrence.end != symbol_end)
+                })
+                .map(move |occurrence| location_value(document, occurrence.start, occurrence.end))
         })
-        .map(|occurrence| location_value(document, occurrence.start, occurrence.end))
         .collect::<Vec<_>>();
     Ok(json!(locations))
 }
@@ -671,15 +736,15 @@ fn prepare_rename(params: &Value, documents: &Documents) -> Result<Value, RpcErr
             "prepareRename requires textDocument.uri and position",
         ));
     };
-    let Some(document) = documents.get(&uri) else {
+    let Some(source_document) = documents.get(&uri) else {
         return Ok(Value::Null);
     };
-    let offset = document.offset_at_position(line, character);
-    let Some((_, symbol)) = document.symbol_at(offset) else {
+    let offset = source_document.offset_at_position(line, character);
+    let Some((target_document, _, symbol)) = resolved_symbol_at(documents, &uri, offset) else {
         return Ok(Value::Null);
     };
     Ok(json!({
-        "range": range_value(document, symbol.start, symbol.end),
+        "range": range_value(target_document, symbol.start, symbol.end),
         "placeholder": symbol.name
     }))
 }
@@ -698,44 +763,59 @@ fn rename(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
             "`{new_name}` is not a valid QVT identifier"
         )));
     }
-    let Some(document) = documents.get(&uri) else {
+    let Some(source_document) = documents.get(&uri) else {
         return Err(RpcError::request_failed("document is not open"));
     };
-    let offset = document.offset_at_position(line, character);
-    let Some((symbol_index, symbol)) = document.symbol_at(offset) else {
+    let offset = source_document.offset_at_position(line, character);
+    let Some((target_document, occurrence, symbol)) = resolved_symbol_at(documents, &uri, offset)
+    else {
         return Err(RpcError::request_failed(
             "no declared QVT symbol at the requested position",
         ));
     };
-    if document.dialect.keywords().contains(&new_name) {
+    let target_uri = target_document.uri.clone();
+    let target_symbol_index = occurrence.symbol_index;
+    if target_document.dialect.keywords().contains(&new_name) {
         return Err(RpcError::invalid_params(format!(
             "`{new_name}` is a reserved {} keyword",
-            document.dialect.name()
+            target_document.dialect.name()
         )));
     }
-    if document.symbols.iter().enumerate().any(|(index, other)| {
-        index != symbol_index
-            && other.kind == symbol.kind
-            && other.scope == symbol.scope
-            && other.name == new_name
-    }) {
+    if target_document
+        .symbols
+        .iter()
+        .enumerate()
+        .any(|(index, other)| {
+            index != target_symbol_index
+                && other.kind == symbol.kind
+                && other.scope == symbol.scope
+                && other.name == new_name
+        })
+    {
         return Err(RpcError::request_failed(format!(
             "renaming `{}` to `{new_name}` would collide with another {}",
             symbol.name,
             symbol.kind.label()
         )));
     }
-    let edits = document
-        .occurrences_of(symbol_index)
-        .map(|occurrence| {
-            json!({
-                "range": range_value(document, occurrence.start, occurrence.end),
-                "newText": new_name
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut changes = serde_json::Map::new();
-    changes.insert(uri, json!(edits));
+    let mut edits_by_uri: HashMap<String, Vec<Value>> = HashMap::new();
+    for document in documents.values() {
+        for occurrence in document.occurrences.iter().filter(|occurrence| {
+            occurrence.target_uri == target_uri && occurrence.symbol_index == target_symbol_index
+        }) {
+            edits_by_uri
+                .entry(document.uri.clone())
+                .or_default()
+                .push(json!({
+                    "range": range_value(document, occurrence.start, occurrence.end),
+                    "newText": new_name
+                }));
+        }
+    }
+    let changes = edits_by_uri
+        .into_iter()
+        .map(|(uri, edits)| (uri, json!(edits)))
+        .collect::<serde_json::Map<_, _>>();
     Ok(json!({"changes": changes}))
 }
 
@@ -987,6 +1067,7 @@ mod tests {
             }),
             &documents,
             &HashMap::new(),
+            &HashMap::new(),
         )
         .expect("completion result");
         assert!(result["items"]
@@ -1010,6 +1091,7 @@ mod tests {
                 "position": {"line": line, "character": character}
             }),
             &documents,
+            &HashMap::new(),
             &HashMap::new(),
         )
         .expect("completion result");
@@ -1066,6 +1148,141 @@ transformation Demo(source : SourceMM, target : TargetMM) {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn imported_symbols_support_cross_document_navigation_and_rename() {
+        let imported_uri = "file:///workspace/base.qvtr";
+        let source_uri = "file:///workspace/main.qvtr";
+        let imported_source = r#"
+transformation Base(source : SourceMM, target : TargetMM) {
+  relation Shared {
+    checkonly domain source s : SourceMM::Item {};
+    enforce domain target t : TargetMM::Item {};
+  }
+}
+"#;
+        let source = r#"
+import 'base.qvtr';
+transformation Main(source : SourceMM, target : TargetMM) {
+  relation Derived overrides Shared {
+    checkonly domain target t : TargetMM::Item {};
+    enforce domain source s : SourceMM::Item {};
+  }
+}
+"#;
+        let mut documents = Documents::from([
+            (
+                imported_uri.to_owned(),
+                document(imported_uri, imported_source),
+            ),
+            (source_uri.to_owned(), document(source_uri, source)),
+        ]);
+        let imports = HashMap::from([(
+            source_uri.to_owned(),
+            vec![ResolvedResource {
+                uri: imported_uri.to_owned(),
+                kind: ResourceKind::Module,
+                alias: None,
+                imported_names: None,
+            }],
+        )]);
+        resolve_imported_references(&mut documents, &imports);
+        assert!(documents[source_uri]
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "qvt.relationOverrideDomains"));
+
+        let reference_offset = source.find("Shared").expect("imported relation reference");
+        let (line, character) = position_at_offset(source, reference_offset);
+        let definition_result = definition(
+            &json!({
+                "textDocument": {"uri": source_uri},
+                "position": {"line": line, "character": character}
+            }),
+            &documents,
+        )
+        .expect("definition result");
+        assert_eq!(definition_result["uri"], imported_uri);
+
+        let references_result = references(
+            &json!({
+                "textDocument": {"uri": source_uri},
+                "position": {"line": line, "character": character},
+                "context": {"includeDeclaration": true}
+            }),
+            &documents,
+        )
+        .expect("references result");
+        assert_eq!(references_result.as_array().expect("references").len(), 2);
+
+        let rename_result = rename(
+            &json!({
+                "textDocument": {"uri": source_uri},
+                "position": {"line": line, "character": character},
+                "newName": "Common"
+            }),
+            &documents,
+        )
+        .expect("rename result");
+        assert_eq!(
+            rename_result["changes"][imported_uri]
+                .as_array()
+                .expect("imported declaration edit")
+                .len(),
+            1
+        );
+        assert_eq!(
+            rename_result["changes"][source_uri]
+                .as_array()
+                .expect("local reference edit")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn completion_respects_selective_operational_imports() {
+        let imported_uri = "file:///workspace/helpers.qvto";
+        let source_uri = "file:///workspace/main.qvto";
+        let imported_source =
+            "transformation Helpers() { mapping Convert() {} mapping Normalize() {} }";
+        let source = "from helpers import Convert;\nCon";
+        let documents = Documents::from([
+            (
+                imported_uri.to_owned(),
+                document(imported_uri, imported_source),
+            ),
+            (source_uri.to_owned(), document(source_uri, source)),
+        ]);
+        let imports = HashMap::from([(
+            source_uri.to_owned(),
+            vec![ResolvedResource {
+                uri: imported_uri.to_owned(),
+                kind: ResourceKind::Module,
+                alias: None,
+                imported_names: Some(vec!["Convert".to_owned()]),
+            }],
+        )]);
+        let (line, character) = position_at_offset(source, source.len());
+        let result = completion(
+            &json!({
+                "textDocument": {"uri": source_uri},
+                "position": {"line": line, "character": character}
+            }),
+            &documents,
+            &HashMap::new(),
+            &imports,
+        )
+        .expect("completion result");
+        let labels = result["items"]
+            .as_array()
+            .expect("completion items")
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&"Convert"));
+        assert!(!labels.contains(&"Normalize"));
     }
 
     #[test]
