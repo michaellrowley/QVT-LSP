@@ -1,15 +1,75 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    path::PathBuf,
 };
 
 use lsp_server::{Connection, Message, Notification, Response};
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::analysis::{analyze_document, Document, Severity, Symbol, SymbolKind, Token};
+use crate::resources::{resolve_resources, ExternalClassifierKind, ExternalModel};
 
 type Documents = HashMap<String, Document>;
 type DocumentVersions = HashMap<String, i64>;
+
+#[derive(Default)]
+struct Workspace {
+    documents: Documents,
+    open_documents: Documents,
+    versions: DocumentVersions,
+    roots: Vec<PathBuf>,
+    models: HashMap<String, ExternalModel>,
+}
+
+impl Workspace {
+    fn new(initialize_params: &Value) -> Self {
+        let mut roots = Vec::new();
+        if let Some(uri) = initialize_params.get("rootUri").and_then(Value::as_str) {
+            add_workspace_root(&mut roots, uri);
+        }
+        if let Some(folders) = initialize_params
+            .get("workspaceFolders")
+            .and_then(Value::as_array)
+        {
+            for uri in folders
+                .iter()
+                .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+            {
+                add_workspace_root(&mut roots, uri);
+            }
+        }
+        if roots.is_empty() {
+            if let Some(path) = initialize_params
+                .get("rootPath")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+            {
+                roots.push(path);
+            }
+        }
+        Self {
+            roots,
+            ..Self::default()
+        }
+    }
+
+    fn rebuild_resources(&mut self) {
+        let graph = resolve_resources(&self.open_documents, &self.roots);
+        self.documents = graph.documents;
+        self.models = graph.models;
+    }
+}
+
+fn add_workspace_root(roots: &mut Vec<PathBuf>, uri: &str) {
+    let Some(path) = Url::parse(uri).ok().and_then(|url| url.to_file_path().ok()) else {
+        return;
+    };
+    if !roots.contains(&path) {
+        roots.push(path);
+    }
+}
 
 #[derive(Debug)]
 struct RpcError {
@@ -42,9 +102,8 @@ impl RpcError {
 
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let (connection, io_threads) = Connection::stdio();
-    let _initialize_params = connection.initialize(server_capabilities())?;
-    let mut documents = Documents::new();
-    let mut versions = DocumentVersions::new();
+    let initialize_params = connection.initialize(server_capabilities())?;
+    let mut workspace = Workspace::new(&initialize_params);
     let mut shutdown_requested = false;
     let mut exit_received = false;
 
@@ -58,7 +117,12 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 let response = if shutdown_requested {
                     Response::new_err(request.id, -32803, "Server is shutting down".to_owned())
                 } else {
-                    match handle_request(&request.method, &request.params, &documents) {
+                    match handle_request(
+                        &request.method,
+                        &request.params,
+                        &workspace.documents,
+                        &workspace.models,
+                    ) {
                         Ok(result) => Response::new_ok(request.id, result),
                         Err(error) => Response::new_err(request.id, error.code, error.message),
                     }
@@ -71,7 +135,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                     break;
                 }
                 if !shutdown_requested {
-                    handle_notification(&connection, &mut documents, &mut versions, &notification)?;
+                    handle_notification(&connection, &mut workspace, &notification)?;
                 }
             }
             Message::Response(_) => {}
@@ -114,8 +178,7 @@ fn server_capabilities() -> Value {
 
 fn handle_notification(
     connection: &Connection,
-    documents: &mut Documents,
-    versions: &mut DocumentVersions,
+    workspace: &mut Workspace,
     notification: &Notification,
 ) -> Result<(), Box<dyn Error>> {
     match notification.method.as_str() {
@@ -132,7 +195,7 @@ fn handle_notification(
                 return Ok(());
             };
             let version = text_document.get("version").and_then(Value::as_i64);
-            analyze_and_publish(connection, documents, versions, uri, text, version)?;
+            analyze_and_publish(connection, workspace, uri, text, version)?;
         }
         "textDocument/didChange" => {
             let Some(text_document) = notification.params.get("textDocument") else {
@@ -144,7 +207,8 @@ fn handle_notification(
                 return Ok(());
             };
             let version = text_document.get("version").and_then(Value::as_i64);
-            if versions
+            if workspace
+                .versions
                 .get(uri)
                 .zip(version.as_ref())
                 .is_some_and(|(current, incoming)| incoming <= current)
@@ -162,7 +226,7 @@ fn handle_notification(
                 eprintln!("qvt-lsp: didChange has no full-document content change for {uri}");
                 return Ok(());
             };
-            analyze_and_publish(connection, documents, versions, uri, text, version)?;
+            analyze_and_publish(connection, workspace, uri, text, version)?;
         }
         "textDocument/didClose" => {
             let Some(uri) = notification
@@ -174,9 +238,11 @@ fn handle_notification(
                 eprintln!("qvt-lsp: didClose notification has no document URI");
                 return Ok(());
             };
-            documents.remove(uri);
-            versions.remove(uri);
+            workspace.open_documents.remove(uri);
+            workspace.versions.remove(uri);
+            workspace.rebuild_resources();
             publish_diagnostics(connection, uri, None, Vec::new())?;
+            publish_open_documents(connection, workspace)?;
         }
         _ => {}
     }
@@ -185,47 +251,27 @@ fn handle_notification(
 
 fn analyze_and_publish(
     connection: &Connection,
-    documents: &mut Documents,
-    versions: &mut DocumentVersions,
+    workspace: &mut Workspace,
     uri: &str,
     text: &str,
     version: Option<i64>,
 ) -> Result<(), Box<dyn Error>> {
     match analyze_document(uri, text) {
         Ok(document) => {
-            let diagnostics = document
-                .diagnostics
-                .iter()
-                .map(|diagnostic| {
-                    let (start_line, start_character) =
-                        document.position_at_offset(diagnostic.start);
-                    let (end_line, end_character) = document.position_at_offset(diagnostic.end);
-                    json!({
-                        "range": {
-                            "start": {"line": start_line, "character": start_character},
-                            "end": {"line": end_line, "character": end_character}
-                        },
-                        "severity": match diagnostic.severity {
-                            Severity::Error => 1
-                        },
-                        "code": diagnostic.code,
-                        "source": "qvt-lsp",
-                        "message": diagnostic.message
-                    })
-                })
-                .collect();
-            documents.insert(uri.to_owned(), document);
+            workspace.open_documents.insert(uri.to_owned(), document);
             if let Some(version) = version {
-                versions.insert(uri.to_owned(), version);
+                workspace.versions.insert(uri.to_owned(), version);
             } else {
-                versions.remove(uri);
+                workspace.versions.remove(uri);
             }
-            publish_diagnostics(connection, uri, version, diagnostics)?;
+            workspace.rebuild_resources();
+            publish_open_documents(connection, workspace)?;
         }
         Err(error) => {
             eprintln!("qvt-lsp: failed to analyze {uri}: {error}");
-            documents.remove(uri);
-            versions.remove(uri);
+            workspace.open_documents.remove(uri);
+            workspace.versions.remove(uri);
+            workspace.rebuild_resources();
             publish_diagnostics(
                 connection,
                 uri,
@@ -241,7 +287,46 @@ fn analyze_and_publish(
                     "message": error
                 })],
             )?;
+            publish_open_documents(connection, workspace)?;
         }
+    }
+    Ok(())
+}
+
+fn publish_open_documents(
+    connection: &Connection,
+    workspace: &Workspace,
+) -> Result<(), Box<dyn Error>> {
+    for uri in workspace.open_documents.keys() {
+        let Some(document) = workspace.documents.get(uri) else {
+            continue;
+        };
+        let diagnostics = document
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let (start_line, start_character) = document.position_at_offset(diagnostic.start);
+                let (end_line, end_character) = document.position_at_offset(diagnostic.end);
+                json!({
+                    "range": {
+                        "start": {"line": start_line, "character": start_character},
+                        "end": {"line": end_line, "character": end_character}
+                    },
+                    "severity": match diagnostic.severity {
+                        Severity::Error => 1
+                    },
+                    "code": diagnostic.code,
+                    "source": "qvt-lsp",
+                    "message": diagnostic.message
+                })
+            })
+            .collect();
+        publish_diagnostics(
+            connection,
+            uri,
+            workspace.versions.get(uri).copied(),
+            diagnostics,
+        )?;
     }
     Ok(())
 }
@@ -266,10 +351,15 @@ fn publish_diagnostics(
     Ok(())
 }
 
-fn handle_request(method: &str, params: &Value, documents: &Documents) -> Result<Value, RpcError> {
+fn handle_request(
+    method: &str,
+    params: &Value,
+    documents: &Documents,
+    models: &HashMap<String, ExternalModel>,
+) -> Result<Value, RpcError> {
     match method {
-        "textDocument/completion" => completion(params, documents),
-        "textDocument/hover" => hover(params, documents),
+        "textDocument/completion" => completion(params, documents, models),
+        "textDocument/hover" => hover(params, documents, models),
         "textDocument/definition" => definition(params, documents),
         "textDocument/references" => references(params, documents),
         "textDocument/prepareRename" => prepare_rename(params, documents),
@@ -281,7 +371,11 @@ fn handle_request(method: &str, params: &Value, documents: &Documents) -> Result
     }
 }
 
-fn completion(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
+fn completion(
+    params: &Value,
+    documents: &Documents,
+    models: &HashMap<String, ExternalModel>,
+) -> Result<Value, RpcError> {
     let Some((uri, line, character)) = text_location(params) else {
         return Err(RpcError::invalid_params(
             "completion requires textDocument.uri and position",
@@ -318,6 +412,55 @@ fn completion(params: &Value, documents: &Documents) -> Result<Value, RpcError> 
                     "newText": symbol.name
                 }
             }));
+        }
+    }
+    for (resource_uri, imported) in documents {
+        if resource_uri == &uri {
+            continue;
+        }
+        for symbol in &imported.symbols {
+            if symbol.name.starts_with(&prefix) && labels.insert(symbol.name.clone()) {
+                items.push(json!({
+                    "label": symbol.name,
+                    "kind": completion_kind(symbol.kind),
+                    "detail": format!("{} {} from {}", imported.dialect.name(), symbol.kind.label(), imported.uri),
+                    "textEdit": {
+                        "range": range_value(document, replace_start, replace_end),
+                        "newText": symbol.name
+                    }
+                }));
+            }
+        }
+    }
+    for model in models.values() {
+        for classifier in &model.classifiers {
+            if classifier.name.starts_with(&prefix) && labels.insert(classifier.name.clone()) {
+                let kind = match classifier.kind {
+                    ExternalClassifierKind::Class => 7,
+                    ExternalClassifierKind::Enumeration => 13,
+                    ExternalClassifierKind::DataType => 25,
+                };
+                let namespace = model
+                    .namespace_uri
+                    .as_deref()
+                    .map(|namespace| format!(" (nsURI `{namespace}`)"))
+                    .unwrap_or_default();
+                items.push(json!({
+                    "label": classifier.name,
+                    "kind": kind,
+                    "detail": format!(
+                        "{} from {} in {}{}",
+                        classifier.qualified_name,
+                        model.package_name.as_deref().unwrap_or("Ecore model"),
+                        model.uri,
+                        namespace
+                    ),
+                    "textEdit": {
+                        "range": range_value(document, replace_start, replace_end),
+                        "newText": classifier.name
+                    }
+                }));
+            }
         }
     }
     items.sort_by(|left, right| {
@@ -359,7 +502,11 @@ fn completion_prefix(document: &Document, offset: usize) -> (usize, usize, Strin
     )
 }
 
-fn hover(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
+fn hover(
+    params: &Value,
+    documents: &Documents,
+    models: &HashMap<String, ExternalModel>,
+) -> Result<Value, RpcError> {
     let Some((uri, line, character)) = text_location(params) else {
         return Err(RpcError::invalid_params(
             "hover requires textDocument.uri and position",
@@ -400,6 +547,75 @@ fn hover(params: &Value, documents: &Documents) -> Result<Value, RpcError> {
             },
             "range": range_value(document, token.start, token.end)
         }));
+    }
+    if token.kind == crate::analysis::TokenKind::Identifier {
+        if let Some((model, classifier)) = models.values().find_map(|model| {
+            model
+                .classifiers
+                .iter()
+                .find(|classifier| classifier.name == name)
+                .map(|classifier| (model, classifier))
+        }) {
+            let mut description = format!(
+                "**{:?}** `{}`\n\nModel: `{}` (`{}`)",
+                classifier.kind,
+                classifier.qualified_name,
+                model.package_name.as_deref().unwrap_or("unknown package"),
+                model.uri
+            );
+            if let Some(namespace_uri) = model.namespace_uri.as_deref() {
+                description.push_str(&format!("\n\nnsURI: `{namespace_uri}`"));
+            }
+            if !classifier.super_types.is_empty() {
+                description.push_str(&format!(
+                    "\n\nSupertypes: {}",
+                    classifier
+                        .super_types
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !classifier.features.is_empty() {
+                description.push_str("\n\nFeatures:");
+                for feature in &classifier.features {
+                    let type_name = feature.type_name.as_deref().unwrap_or("unknown");
+                    let reference = if feature.is_reference {
+                        " reference"
+                    } else {
+                        ""
+                    };
+                    let multiplicity = match (feature.lower_bound, feature.upper_bound) {
+                        (Some(lower), Some(upper)) => format!(" [{lower}..{upper}]"),
+                        (Some(lower), None) => format!(" [{lower}..*]"),
+                        _ => String::new(),
+                    };
+                    description.push_str(&format!(
+                        "\n- `{}`: `{}`{}{}",
+                        feature.name, type_name, reference, multiplicity
+                    ));
+                }
+            }
+            if !classifier.literals.is_empty() {
+                description.push_str(&format!(
+                    "\n\nLiterals: {}",
+                    classifier
+                        .literals
+                        .iter()
+                        .map(|literal| format!("`{literal}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            return Ok(json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": description
+                },
+                "range": range_value(document, token.start, token.end)
+            }));
+        }
     }
     Ok(Value::Null)
 }
@@ -770,6 +986,7 @@ mod tests {
                 "position": {"line": 0, "character": 0}
             }),
             &documents,
+            &HashMap::new(),
         )
         .expect("completion result");
         assert!(result["items"]
@@ -793,6 +1010,7 @@ mod tests {
                 "position": {"line": line, "character": character}
             }),
             &documents,
+            &HashMap::new(),
         )
         .expect("completion result");
         let mapping = result["items"]

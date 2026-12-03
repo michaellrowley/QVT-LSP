@@ -61,7 +61,23 @@ pub(crate) struct Diagnostic {
 pub(crate) enum TokenKind {
     Identifier,
     Number,
+    String,
     Punctuation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ResourceKind {
+    Module,
+    Model,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResourceReference {
+    pub raw: String,
+    pub kind: ResourceKind,
+    pub is_unit: bool,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +104,7 @@ pub(crate) struct Occurrence {
     pub symbol_index: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct Document {
     pub uri: String,
     pub text: String,
@@ -95,6 +112,7 @@ pub(crate) struct Document {
     pub tokens: Vec<Token>,
     pub symbols: Vec<Symbol>,
     pub occurrences: Vec<Occurrence>,
+    pub resources: Vec<ResourceReference>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -144,6 +162,7 @@ pub(crate) fn analyze_document(uri: &str, text: &str) -> Result<Document, String
 
     let tokens = tokenize(text);
     let (token_scopes, scope_parents) = assign_scopes(&tokens, text);
+    let resources = collect_resource_references(dialect, &tokens, text, &token_scopes);
     let mut symbols = collect_symbols(dialect, &tokens, text, &token_scopes);
     let mut diagnostics = syntax_diagnostics(tree.root_node(), text);
     diagnostics.extend(semantic_diagnostics(
@@ -173,6 +192,7 @@ pub(crate) fn analyze_document(uri: &str, text: &str) -> Result<Document, String
         tokens,
         symbols,
         occurrences,
+        resources,
         diagnostics,
     })
 }
@@ -297,6 +317,7 @@ fn tokenize(source: &str) -> Vec<Token> {
             continue;
         }
         if bytes[index] == b'\'' || bytes[index] == b'"' {
+            let start = index;
             let quote = bytes[index];
             index += 1;
             while index < bytes.len() {
@@ -312,6 +333,11 @@ fn tokenize(source: &str) -> Vec<Token> {
                     index += char_width(bytes[index]);
                 }
             }
+            tokens.push(Token {
+                start,
+                end: index,
+                kind: TokenKind::String,
+            });
             continue;
         }
 
@@ -370,6 +396,123 @@ fn is_identifier_continue(byte: u8) -> bool {
 
 fn token_text<'a>(token: &Token, source: &'a str) -> &'a str {
     source.get(token.start..token.end).unwrap_or_default()
+}
+
+fn collect_resource_references(
+    dialect: Dialect,
+    tokens: &[Token],
+    source: &str,
+    token_scopes: &[usize],
+) -> Vec<ResourceReference> {
+    let mut resources = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token_scopes[index] != 0 {
+            continue;
+        }
+        match (dialect, token_text(token, source)) {
+            (Dialect::Relations | Dialect::Core, "import") => {
+                if let Some(uri) = tokens
+                    .get(index + 1)
+                    .filter(|next| next.kind == TokenKind::String && token_scopes[index + 1] == 0)
+                {
+                    resources.push(ResourceReference {
+                        raw: string_contents(token_text(uri, source)),
+                        kind: ResourceKind::Module,
+                        is_unit: false,
+                        start: uri.start,
+                        end: uri.end,
+                    });
+                }
+            }
+            (Dialect::Operational, "import") => {
+                let end = (index + 1..tokens.len())
+                    .find(|candidate| {
+                        token_scopes[*candidate] == 0
+                            && token_text(&tokens[*candidate], source) == ";"
+                    })
+                    .unwrap_or(tokens.len());
+                if let Some(reference) = resource_name(tokens, source, index + 1, end) {
+                    resources.push(reference);
+                }
+            }
+            (Dialect::Operational, "from") => {
+                let Some(import_index) = (index + 1..tokens.len()).find(|candidate| {
+                    token_scopes[*candidate] == 0
+                        && token_text(&tokens[*candidate], source) == "import"
+                }) else {
+                    continue;
+                };
+                if let Some(reference) = resource_name(tokens, source, index + 1, import_index) {
+                    resources.push(reference);
+                }
+            }
+            (Dialect::Operational, "modeltype") => {
+                let Some(uses_index) = (index + 1..tokens.len()).find(|candidate| {
+                    token_scopes[*candidate] == 0
+                        && matches!(
+                            token_text(&tokens[*candidate], source),
+                            "uses" | ";" | "where"
+                        )
+                }) else {
+                    continue;
+                };
+                if token_text(&tokens[uses_index], source) != "uses" {
+                    continue;
+                }
+                let end = (uses_index + 1..tokens.len())
+                    .find(|candidate| {
+                        token_scopes[*candidate] == 0
+                            && matches!(token_text(&tokens[*candidate], source), "where" | ";")
+                    })
+                    .unwrap_or(tokens.len());
+                for uri in tokens[uses_index + 1..end]
+                    .iter()
+                    .filter(|candidate| candidate.kind == TokenKind::String)
+                {
+                    resources.push(ResourceReference {
+                        raw: string_contents(token_text(uri, source)),
+                        kind: ResourceKind::Model,
+                        is_unit: false,
+                        start: uri.start,
+                        end: uri.end,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    resources
+}
+
+fn resource_name(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    end: usize,
+) -> Option<ResourceReference> {
+    let first = tokens.get(start)?;
+    let last = tokens.get(end.checked_sub(1)?)?;
+    if first.kind != TokenKind::Identifier {
+        return None;
+    }
+    let raw = tokens[start..end]
+        .iter()
+        .map(|token| token_text(token, source))
+        .collect::<String>();
+    Some(ResourceReference {
+        raw,
+        kind: ResourceKind::Module,
+        is_unit: true,
+        start: first.start,
+        end: last.end,
+    })
+}
+
+fn string_contents(value: &str) -> String {
+    let Some(contents) = value.get(1..value.len().saturating_sub(1)) else {
+        return value.to_owned();
+    };
+    contents.replace("\\'", "'").replace("\\\"", "\"")
 }
 
 fn assign_scopes(tokens: &[Token], source: &str) -> (Vec<usize>, Vec<Option<usize>>) {
@@ -1164,5 +1307,28 @@ transformation Demo(source : SourceMM, target : TargetMM) {
             Dialect::from_uri("file:///model.qvtc", OPERATIONAL),
             Dialect::Core
         );
+    }
+
+    #[test]
+    fn collects_module_and_model_resource_references() {
+        let relations = analyze_document(
+            "file:///workspace/relations.qvtr",
+            &format!("import 'lib/base.qvtr';\n{RELATIONS}"),
+        )
+        .expect("relations document");
+        assert_eq!(relations.resources.len(), 1);
+        assert_eq!(relations.resources[0].raw, "lib/base.qvtr");
+        assert_eq!(relations.resources[0].kind, ResourceKind::Module);
+
+        let operational = analyze_document(
+            "file:///workspace/operational.qvto",
+            "import demo.helpers;\nmodeltype Source uses pkg('models/source.ecore');",
+        )
+        .expect("operational document");
+        assert_eq!(operational.resources.len(), 2);
+        assert_eq!(operational.resources[0].raw, "demo.helpers");
+        assert_eq!(operational.resources[0].kind, ResourceKind::Module);
+        assert_eq!(operational.resources[1].raw, "models/source.ecore");
+        assert_eq!(operational.resources[1].kind, ResourceKind::Model);
     }
 }
