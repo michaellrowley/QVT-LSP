@@ -1,0 +1,38 @@
+# Normalized from OMG QVT 1.3, clause 9.18 (formal/16-06-03).
+# OCL productions such as typeCS and OclExpressionCS remain external.
+%axiom TopLevel
+
+TopLevel -> Import* (Transformation | Mapping | Query)* ;
+Import -> 'import' (simpleNameCS ':')? URI ('::' simpleNameCS)* ('::*')? ';' ;
+URI -> '\'' StringChar* '\'' ;
+Transformation -> 'transformation' TransformationName '{' (Direction ';')* '}' ('extends' TransformationName (',' TransformationName)*)? ;
+Direction -> DirectionName? ('imports' PackageName (',' PackageName)*)? ('uses' DirectionName (',' DirectionName)*)? ;
+Mapping -> 'abstract'? 'map' MappingName ('in' TransformationName)? ('refines' MappingName)? '{' (('check'? 'enforce'?) DirectionName '(' DomainGuardPattern ')' '{' DomainBottomPattern '}')* 'where' '(' MiddleGuardPattern ')' '{' MiddleBottomPattern '}' ComposedMapping* '}' ;
+ComposedMapping -> 'map' MappingName? ('refines' MappingName)? '{' (('check'? 'enforce'?) DirectionName '(' DomainGuardPattern ')' '{' DomainBottomPattern '}')* 'where' '(' MiddleGuardPattern ')' '{' MiddleBottomPattern '}' ComposedMapping* '}' ;
+DomainGuardPattern -> GuardPattern ;
+MiddleGuardPattern -> GuardPattern ;
+DomainBottomPattern -> BottomPattern ;
+MiddleBottomPattern -> BottomPattern ;
+GuardPattern -> (Variable (',' Variable)*)? ('|' (Predicate ';')+)? ;
+BottomPattern -> ((Variable | RealizedVariable) (',' (Variable | RealizedVariable))*)? ('|' ((Constraint | EnforcementOperation) ';')+)? ;
+EnforcementOperation -> ('create' | 'delete') OperationCallExpCS ;
+Variable -> VariableName ':' TypeDeclaration (':=' ValueOCLExpr)? ;
+RealizedVariable -> 'realize' VariableName ':' TypeDeclaration ;
+Constraint -> Predicate | Assignment ;
+Predicate -> BooleanOCLExpr ;
+Assignment -> 'default'? SlotOwnerOCLExpr '.' PropertyName ':=' ValueOCLExpr ;
+Query -> 'query' QueryId '(' (ParamDeclaration (',' ParamDeclaration)*)? ')' ':' TypeDeclaration (';' | '{' QueryOCLExpr '}') ;
+QueryId -> PathNameCS ;
+ParamDeclaration -> ParameterName ':' TypeDeclaration ;
+DirectionName -> simpleNameCS ;
+MappingName -> pathNameCS ;
+PackageName -> pathNameCS ;
+PropertyName -> simpleNameCS ;
+QueryName -> pathNameCS ;
+TransformationName -> pathNameCS ;
+VariableName -> simpleNameCS ;
+TypeDeclaration -> typeCS ;
+BooleanOCLExpr -> OclExpressionCS ;
+QueryOCLExpr -> OclExpressionCS ;
+SlotOwnerOCLExpr -> OclExpressionCS ;
+ValueOCLExpr -> OclExpressionCS ;
