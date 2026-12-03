@@ -1,0 +1,33 @@
+# Normalized from OMG QVT 1.3, clause 7.13.4 (formal/16-06-03).
+# OCL productions such as simpleNameCS and OclExpressionCS remain external.
+%axiom topLevel
+
+identifier -> simpleNameCS ;
+topLevel -> import* transformation* ;
+import -> 'import' (identifier ':')? URI ('::' identifier)* ('::*')? ';' ;
+URI -> '\'' StringChar* '\'' ;
+transformation -> 'transformation' transformationId '(' modelDecl (',' modelDecl)* ')' ('extends' transformationId)? '{' keyDecl* (relation | query)* '}' ;
+transformationId -> pathNameCS ;
+modelDecl -> modelId ':' (metaModelId | '{' metaModelId (',' metaModelId)* '}') ;
+modelId -> identifier ;
+metaModelId -> identifier ;
+keyDecl -> 'key' classId '{' keyProperty (',' keyProperty)* '}' ';' ;
+classId -> pathNameCS ;
+keyProperty -> identifier | 'opposite' '(' classId '::' identifier ')' ;
+relation -> 'top'? 'abstract'? 'relation' identifier ('overrides' identifier)? '{' varDeclaration* (domain | primitiveTypeDomain)+ when? where? '}' ;
+varDeclaration -> identifier (',' identifier)* ':' typeCS ('=' OclExpressionCS)? ';' ;
+domain -> checkEnforceQualifier? 'domain' modelId template (',' template)* ('implementedby' OperationCallExpCS)? ('default_values' '{' assignmentExp+ '}')? ';' ;
+primitiveTypeDomain -> 'primitive' 'domain' identifier ':' typeCS ';' ;
+checkEnforceQualifier -> 'checkonly' | 'enforce' ;
+template -> (objectTemplate | collectionTemplate) ('{' OclExpressionCS '}')? ;
+objectTemplate -> identifier? ':' pathNameCS '{' propertyTemplateList? '}' ;
+propertyTemplateList -> propertyTemplate (',' propertyTemplate)* ;
+propertyTemplate -> identifier '=' OclExpressionCS | 'opposite' '(' classId '::' identifier ')' '=' OclExpressionCS ;
+collectionTemplate -> identifier? ':' CollectionTypeIdentifierCS '(' typeCS ')' '{' memberSelection? '}' ;
+memberSelection -> (identifier | template | '_') (',' (identifier | template | '_'))* ('++' (identifier | '_'))? ;
+assignmentExp -> identifier '=' OclExpressionCS ';' ;
+when -> 'when' '{' (OclExpressionCS ';')* '}' ;
+where -> 'where' '{' (OclExpressionCS ';')* '}' ;
+query -> 'query' queryId '(' (paramDeclaration (',' paramDeclaration)*)? ')' ':' typeCS (';' | '{' OclExpressionCS '}') ;
+queryId -> PathNameCS ;
+paramDeclaration -> identifier ':' typeCS ;
